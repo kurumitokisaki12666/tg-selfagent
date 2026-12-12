@@ -602,4 +602,4 @@ npm test   # 跑单元测试
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+GPL-3.0，见 [LICENSE](LICENSE)。
