@@ -1,6 +1,12 @@
+<div align="center">
+<img src="assets/icon.svg" width="96" alt="tg-selfagent icon">
+
 # tg-selfagent
 
-[![CI](https://github.com/kurumiZafkiel12/tg-selfagent/actions/workflows/ci.yml/badge.svg)](https://github.com/kurumiZafkiel12/tg-selfagent/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+**跑在 Telegram 个人账号上的 AI 聊天机器人（userbot）**
+
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE) ![Node.js](https://img.shields.io/badge/Node.js-339933) [![Release](https://img.shields.io/github/v/release/kurumiZafkiel12/tg-selfagent)](https://github.com/kurumiZafkiel12/tg-selfagent/releases) [![CI](https://github.com/kurumiZafkiel12/tg-selfagent/actions/workflows/ci.yml/badge.svg)](https://github.com/kurumiZafkiel12/tg-selfagent/actions/workflows/ci.yml)
+</div>
 
 > 原名 `KurumiAIUserbot`，GitHub 旧仓库链接会自动重定向到本仓库。
 
