@@ -1987,3 +1987,119 @@ test("v0.3.5 系统提示与 tools 通道对齐：普通闲聊不注入 TOOLS_PR
   assert.ok(toolCallReq, "群记录查询应挂载原生 tools 通道");
   assert.ok(toolCallReq.messages[0].content.includes("你有一组内置工具可以调用"), "挂载 tools 时应注入工具说明");
 });
+
+test("v0.3.6 同名动漫角色（山田杏奈）口语说「照片」走 generate_image 工具时，先上网查证身份并锁定二次元画风不画成真人", async () => {
+  const imgPrompts = [];
+  const wikiQueries = [];
+  const fakePng = Buffer.alloc(600, 7).toString("base64");
+  const f = fixture({
+    config: {
+      providers: [
+        { name: "default", baseURL: "https://a.example.com/v1", apiKey: "k", model: "m-chat", weight: 1, dailyLimit: 50 },
+        { name: "img", baseURL: "https://img.example.com/v1", apiKey: "k-img", model: "gpt-image-1", weight: 1, dailyLimit: 50, image: true },
+      ],
+    },
+    model: async (params) => {
+      const sys = params.messages?.[0]?.content || "";
+      const usr = params.messages?.[1]?.content || "";
+      if (Array.isArray(params.tools) && params.tools.length > 0) {
+        const hasToolResult = params.messages.some((m) => m.role === "tool");
+        if (!hasToolResult) {
+          return {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [{
+                  id: "call_img_yamada",
+                  type: "function",
+                  function: {
+                    name: "generate_image",
+                    arguments: JSON.stringify({ prompt: "A candid photo of Anna Yamada eating potato chips" }),
+                  },
+                }],
+              },
+            }],
+          };
+        }
+        return { choices: [{ message: { role: "assistant", content: "画好了。" } }] };
+      }
+      let out = "NONE";
+      if (sys.includes("是否涉及具体的动漫")) {
+        out = "ANIME|山田杏奈 我心里危险的东西";
+      } else if (sys.includes("生图提示词补充助手")) {
+        assert.ok(String(usr).includes("二次元动漫/游戏角色"), "应传入二次元身份核对结果");
+        assert.ok(String(usr).includes("我心里危险的东西"), "应传入联网/百科查到的作品名");
+        out = "2D anime illustration style, Anna Yamada from The Dangers in My Heart (僕の心のヤバイやつ), long straight dark hair, tall schoolgirl";
+      }
+      if (params.stream) {
+        return (async function* () {
+          yield { choices: [{ delta: { content: out } }] };
+        })();
+      }
+      return { choices: [{ message: { content: out } }] };
+    },
+    deps: {
+      wikiLookup: async (q) => {
+        wikiQueries.push(q);
+        return "《我心里危险的东西》女主角山田杏奈，二次元动漫角色，留着黑色长直发，爱吃零食薯片。";
+      },
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        imgPrompts.push(body.prompt);
+        return { ok: true, status: 200, json: async () => ({ data: [{ b64_json: fakePng }] }) };
+      },
+    },
+  });
+
+  await f.handler(f.event("生成一张山田杏奈在吃薯片的照片"));
+  assert.equal(f.files.length, 1, "应成功生成图片");
+  assert.ok(wikiQueries.some((q) => q.includes("山田杏奈")), "无 Lightpanda/搜索Key 时也应自动查百科核对人物");
+  assert.match(imgPrompts[0], /^2D anime illustration style \(NOT a real-life human photograph\),/);
+  assert.match(imgPrompts[0], /Anna Yamada from The Dangers in My Heart/);
+});
+
+test("v0.3.6 快线生图：口语「照片」自动转动漫插画，明确要求真人/cosplay 时尊重风格", async () => {
+  const imgPrompts = [];
+  const fakePng = Buffer.alloc(600, 7).toString("base64");
+  const f = fixture({
+    config: {
+      providers: [
+        { name: "default", baseURL: "https://a.example.com/v1", apiKey: "k", model: "m-chat", weight: 1, dailyLimit: 50 },
+        { name: "img", baseURL: "https://img.example.com/v1", apiKey: "k-img", model: "gpt-image-1", weight: 1, dailyLimit: 50, image: true },
+      ],
+    },
+    model: async (params) => {
+      const sys = params.messages?.[0]?.content || "";
+      let out = "NONE";
+      if (sys.includes("是否涉及具体的动漫")) {
+        out = "ANIME|山田杏奈 我心里危险的东西";
+      } else if (sys.includes("生图提示词补充助手")) {
+        out = "NONE";
+      }
+      if (params.stream) {
+        return (async function* () {
+          yield { choices: [{ delta: { content: out } }] };
+        })();
+      }
+      return { choices: [{ message: { content: out } }] };
+    },
+    deps: {
+      wikiLookup: async () => "《我心里危险的东西》女主角山田杏奈",
+      fetchImpl: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        imgPrompts.push(body.prompt);
+        return { ok: true, status: 200, json: async () => ({ data: [{ b64_json: fakePng }] }) };
+      },
+    },
+  });
+
+  await f.handler(f.event("画一张 山田杏奈在吃薯片的照片"));
+  assert.equal(f.files.length, 1);
+  assert.ok(!imgPrompts[0].includes("照片"), "二次元角色口语「照片」不应原样传给生图模型");
+  assert.match(imgPrompts[0], /山田杏奈在吃薯片的动漫插画/);
+
+  await f.handler(f.event("画一张 山田杏奈的真人cosplay照片"));
+  assert.equal(f.files.length, 2);
+  assert.equal(imgPrompts[1], "山田杏奈的真人cosplay照片", "明确要求真人/cosplay 时应保留「照片」与原始方向");
+});

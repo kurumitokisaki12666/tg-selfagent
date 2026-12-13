@@ -78,7 +78,7 @@ import {
 } from "./imagegen.js";
 import { decideSplit, MAX_SPLIT_PARTS } from "./split.js";
 import { composeClockName, currentHHMM} from "./nameclock.js";
-import { toolGate, TOOLS_PROMPT_NOTE, executeTool, extractTextToolCalls, stripTextToolCalls, directToolCommand, mechanicalBulkRequest, bulkRefusalNote } from "./tools.js";
+import { toolGate, TOOLS_PROMPT_NOTE, executeTool, extractTextToolCalls, stripTextToolCalls, directToolCommand, mechanicalBulkRequest, bulkRefusalNote, wikiTool } from "./tools.js";
 import { chatWithTools } from "./toolchat.js";
 import { ToolStore } from "./toolstore.js";
 import { synthesizeEdgeTts, EDGE_DEFAULT_VOICE } from "./edgetts.js";
@@ -433,7 +433,26 @@ return parseSerperResults(data).text || "";
 }
 return "";
 };
-const sleepFn = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  // 生图人物身份核对兜底（v0.3.6）：未配 Lightpanda/搜索 Key 时，生产环境可免 Key 查中文维基/维基数据；
+  // 离线测试若显式传入 deps.fetchImpl 且未传 deps.wikiLookup，则跳过外网兜底避免命中测试 stub。
+  const wikiLookupImpl =
+    deps.wikiLookup ||
+    (deps.fetchImpl
+      ? null
+      : async (query) => {
+          const q = String(query || "").trim();
+          if (!q) return "";
+          for (const src of ["wikipedia", "wikidata"]) {
+            try {
+              const res = await wikiTool(q, src);
+              if (res && !/没找到/.test(res)) return String(res).slice(0, 600);
+            } catch {
+              // 单源失败静默换下一个兜底源。
+            }
+          }
+          return "";
+        });
+  const sleepFn = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
 const updateProfile =
 deps.updateProfile ||
 (async (firstName, lastName) => {
@@ -2903,16 +2922,17 @@ if (timer) clearTimeout(timer);
     const q = String(rawPrompt || "").trim();
     const hasLightpanda = config.searchProvider === "lightpanda";
     const hasWebSearch = hasLightpanda || Boolean(config.searchApiKey);
-    if (!q || !hasWebSearch) return "";
+    if (!q || (!hasWebSearch && !wikiLookupImpl)) return "";
 
     let subjectQuery = "";
+    let subjectKind = "ANIME";
     try {
       const judged = await askModelOnce(
         [
           {
             role: "system",
             content:
-              "判断这个生图需求是否涉及具体的动漫/游戏/影视/虚拟角色或特定人物外观，需要上网查证其真实外貌（发色、瞳色、发型、配饰）以防画错。如果只是普通物体、风景、动物、泛指人物（如「一只猫」「夕阳下的海边灯塔」「穿白裙的少女」），只输出 NO；如果涉及具体角色或人物（如「蕾塞」「校服狂三」「惠惠」「芙宁娜」），只输出一行适合搜图/搜设定的简短关键词（角色名 + 作品名，不要引号、不要解释），例如：蕾塞 链锯人。",
+              "判断这个生图需求是否涉及具体的动漫/游戏/轻小说/影视/虚拟角色或特定人物，需要上网查证其真实身份（二次元角色还是三次元真人）与外貌（发色、瞳色、发型、配饰）以防画错或把动漫角色画成真人。如果只是普通物体、风景、动物、泛指人物（如「一只猫」「夕阳下的海边灯塔」「穿白裙的少女」），只输出 NO；如果涉及具体角色或人物，只输出一行：<类型>|<关键词>（不要引号、不要解释），<类型> 为 ANIME（动漫/漫画/轻小说/游戏/VTuber等二次元角色）或 REAL（明确的三次元真人明星/历史人物/现实人物），关键词尽量带作品名，例如：ANIME|蕾塞 链锯人。特别注意同名消歧：若名字同时对应知名动漫/游戏角色与现实真人（例如「山田杏奈」既是《我心里危险的东西》动漫女主又是日本女演员），除非用户明确要求真人/演员/明星/三次元/cosplay，否则一律优先判定为 ANIME 并补全动漫作品名（例如：ANIME|山田杏奈 我心里危险的东西）。用户口语里的「照片」通常只是指「图片」，不代表要把动漫角色画成真人。",
           },
           { role: "user", content: q },
         ],
@@ -2920,7 +2940,14 @@ if (timer) clearTimeout(timer);
       );
       const line = String(judged || "").split("\n")[0].trim().replace(/^["「『]+|["」』]+$/g, "").trim();
       if (!line || /^no$/i.test(line) || line === "不需要" || line === "否") return "";
-      subjectQuery = line.slice(0, 60);
+      const typedMatch = line.match(/^(ANIME|REAL)\s*[|｜:：]\s*(.+)$/i);
+      if (typedMatch) {
+        subjectKind = typedMatch[1].toUpperCase();
+        subjectQuery = typedMatch[2].trim().slice(0, 60);
+      } else {
+        subjectQuery = line.slice(0, 60);
+      }
+      if (!subjectQuery) return "";
     } catch {
       return "";
     }
@@ -2928,7 +2955,26 @@ if (timer) clearTimeout(timer);
     let imageDesc = "";
     let webDesc = "";
 
-    // 1) 浏览器搜图 + 识图池：拉 1 张真实参考图让识图模型看清发色/瞳色/服装
+    // 1) 先联网/百科核对人物身份与文字设定（确认是动漫角色还是真人，以及作品名/发色/瞳色/服装）
+    if (hasWebSearch) {
+      try {
+        const webQuery = subjectKind === "ANIME" ? `${subjectQuery} 动漫 角色 外貌 发色 瞳色` : `${subjectQuery} 人物 外貌 特征`;
+        const txt = await webSearchImpl(webQuery);
+        if (txt) webDesc = String(txt).trim().slice(0, 600);
+      } catch (err) {
+        logger.warn(`生图参考网页搜索失败（${subjectQuery}）：${err.message}`);
+      }
+    }
+    if (!webDesc && wikiLookupImpl) {
+      try {
+        const wikiTxt = await wikiLookupImpl(subjectQuery);
+        if (wikiTxt) webDesc = String(wikiTxt).trim().slice(0, 600);
+      } catch (err) {
+        logger.warn(`生图参考百科查询失败（${subjectQuery}）：${err.message}`);
+      }
+    }
+
+    // 2) 浏览器搜图 + 识图池：拉 1 张真实参考图让识图模型看清发色/瞳色/服装
     const nowMs = Date.now();
     const visionItems = flattenVisionPool(config.visionPool).filter((it) => {
       const e = pool.getByName(it.apiName);
@@ -2936,7 +2982,8 @@ if (timer) clearTimeout(timer);
     });
     if (hasLightpanda && visionItems.length > 0) {
       try {
-        const urls = await imageSearchImpl(`${subjectQuery} 立绘`);
+        const imgQuery = subjectKind === "ANIME" ? `${subjectQuery} 动漫 立绘` : subjectQuery;
+        const urls = await imageSearchImpl(imgQuery);
         for (const u of (urls || []).slice(0, 3)) {
           try {
             const imgRes = await fetchImpl(u, { signal: AbortSignal.timeout(8000) });
@@ -2987,42 +3034,53 @@ if (timer) clearTimeout(timer);
       }
     }
 
-    // 2) 浏览器网页搜索：核对角色文字设定（发色/瞳色/服装）
-    try {
-      const txt = await webSearchImpl(`${subjectQuery} 外貌 发色 瞳色 服装`);
-      if (txt) webDesc = String(txt).trim().slice(0, 600);
-    } catch (err) {
-      logger.warn(`生图参考网页搜索失败（${subjectQuery}）：${err.message}`);
-    }
-
     const parts = [];
+    if (subjectKind === "ANIME") {
+      parts.push(`【人物身份核对】二次元动漫/游戏角色：${subjectQuery}（除非用户明确要求真人/写实/cosplay，否则必须按二次元动漫插画风格绘制，严禁画成三次元真人照片）`);
+    } else {
+      parts.push(`【人物身份核对】现实人物：${subjectQuery}`);
+    }
     if (imageDesc) parts.push(`【浏览器搜图实看参考】${imageDesc}`);
     if (webDesc) parts.push(`【浏览器网页设定参考】${webDesc}`);
     if (parts.length > 0) {
-      logger.info(`生图参考检索完成（${subjectQuery}）：搜图识图=${imageDesc ? "命中" : "无"}，网页=${webDesc ? "命中" : "无"}`);
+      logger.info(`生图参考检索完成（${subjectKind}:${subjectQuery}）：搜图识图=${imageDesc ? "命中" : "无"}，网页/百科=${webDesc ? "命中" : "无"}`);
     }
     return parts.join("\n");
   }
 
   /**
-   * 用户原话优先直给生图模型，聊天 API 只做简短补充（v0.3.3）：
-   * - 永远把用户的原始需求（rawPrompt）原封不动放在最前面传给 GPT 等生图模型，防止聊天模型擅自改掉画风/构图方向；
+   * 用户原话优先直给生图模型，聊天 API 只做简短补充（v0.3.3 / v0.3.6）：
+   * - 永远把用户的原始需求（rawPrompt）放最前面传给 GPT 等生图模型，防止聊天模型擅自改掉画风/构图方向；
    * - 聊天模型只负责输出简短的事实补充（如动漫角色英文/日文原名、作品名及准确发色/瞳色/标志性配饰；有浏览器参考时严格按参考补）；
-   * - 如果不需要补充（或模型输出 NONE / 失败），直接原样返回 rawPrompt。
+   * - v0.3.6：若联网核对确认为二次元动漫/游戏角色且用户未明确要求真人/写实/cosplay，
+   *   把口语里的「照片」规范为「动漫插画」并锁定 2D anime illustration style，防止动漫角色被画成三次元真人。
    */
-  async function expandImagePromptWithLLM(rawPrompt, referenceContext = "") {
+  async function expandImagePromptWithLLM(rawPrompt, referenceContext = "", options = {}) {
     const original = String(rawPrompt || "").trim();
     if (!original) return "";
+    const userIntentText = String(options.userQuestion || original).trim();
+    const isAnimeSubject = /【人物身份核对】二次元动漫\/游戏角色/.test(String(referenceContext || ""));
+    const wantsLiveAction = /(真人|三次元|写实|cosplay|cos照|实景|实拍|电影剧照|photorealistic|live[- ]?action)/i.test(userIntentText);
+    let effectiveOriginal = original;
+    if (isAnimeSubject && !wantsLiveAction) {
+      effectiveOriginal = effectiveOriginal.replace(/照片/g, "动漫插画");
+      if (options.userQuestion && /\b(?:photo|photograph|photorealistic|candid photo)\b/i.test(effectiveOriginal)) {
+        effectiveOriginal = `2D anime illustration style (NOT a real-life human photograph), ${effectiveOriginal}`;
+      }
+    }
     try {
+      const animeRule = isAnimeSubject && !wantsLiveAction
+        ? "注意：经核对这是二次元动漫/游戏角色，且用户未要求真人/写实/cosplay，补充信息必须明确包含 2D anime illustration style（二次元动漫插画风格，非三次元真人照片）、作品名与角色英文/日文原名，以及准确发色/瞳色/配饰。"
+        : "不要重写用户原话，不要改变用户指定的风格或场景。";
       const userContent = referenceContext
-        ? `用户原始生图要求：${original}\n\n${referenceContext}\n\n请只输出需要补充的简短事实细节（如角色英文/日文原名、作品名、参考资料中的准确发色/瞳色/标志性配饰），不要重写用户原话，不要改变用户指定的风格或场景。若无需补充，只输出 NONE。`
-        : `用户原始生图要求：${original}\n\n若涉及已知动漫/游戏/影视角色且用户未写全外貌细节，只输出简短的事实补充（角色英文/日文原名、作品名、准确发色/瞳色/标志性配饰）；若用户要求本身已清晰或为普通风景物体无需补充，只输出 NONE。不要重写用户原话，不要改动用户方向。`;
+        ? `用户原始生图要求：${effectiveOriginal}\n\n${referenceContext}\n\n请只输出需要补充的简短事实细节（如角色英文/日文原名、作品名、参考资料中的准确发色/瞳色/标志性配饰）。${animeRule}若无需补充，只输出 NONE。`
+        : `用户原始生图要求：${effectiveOriginal}\n\n若涉及已知动漫/游戏/影视角色且用户未写全外貌细节，只输出简短的事实补充（角色英文/日文原名、作品名、准确发色/瞳色/标志性配饰）；若用户要求本身已清晰或为普通风景物体无需补充，只输出 NONE。不要重写用户原话，不要改动用户方向。`;
       const out = await askModelOnce(
         [
           {
             role: "system",
             content:
-              "你是生图提示词补充助手。用户的原始提示词会被原样发给生图模型，你绝对不要重写或改动用户的构图、画风、氛围和要求；你只负责在必要时输出一行简短的补充信息（≤120字，例如角色英文/日文原名、作品名、准确发色/瞳色/标志性配饰；若有浏览器参考资料则严格以参考资料为准）。不需要补充时只输出 NONE。不要引号、不要前缀、不要解释。",
+              "你是生图提示词补充助手。用户的原始提示词会被原样发给生图模型，你绝对不要重写或改动用户的构图、氛围和要求；你只负责在必要时输出一行简短的补充信息（≤140字，例如角色英文/日文原名、作品名、准确发色/瞳色/标志性配饰；若为二次元动漫/游戏角色且用户未要求真人/写实/cosplay，必须标明 2D anime illustration style 非真人摄影；若有浏览器参考资料则严格以参考资料为准）。不需要补充时只输出 NONE。不要引号、不要前缀、不要解释。",
           },
           { role: "user", content: userContent },
         ],
@@ -3030,15 +3088,21 @@ if (timer) clearTimeout(timer);
       );
       const cleaned = String(out || "").trim().replace(/^["「『]+|["」』]+$/g, "").trim();
       if (!cleaned || /^none$/i.test(cleaned) || cleaned === "无" || cleaned === "不需要") {
-        return original;
+        if (isAnimeSubject && !wantsLiveAction && !/2d anime|二次元|动漫插画/i.test(effectiveOriginal)) {
+          return `${effectiveOriginal}（补充参考：2D anime illustration style，二次元动漫角色插画风格，非三次元真人照片）`;
+        }
+        return effectiveOriginal;
       }
       if (cleaned.length <= 600) {
-        return `${original}（补充参考：${cleaned}）`;
+        return `${effectiveOriginal}（补充参考：${cleaned}）`;
       }
     } catch (err) {
       logger.warn(`生图提示词补充失败，直接用原始描述：${err.message}`);
     }
-    return original;
+    if (isAnimeSubject && !wantsLiveAction && !/2d anime|二次元|动漫插画/i.test(effectiveOriginal)) {
+      return `${effectiveOriginal}（补充参考：2D anime illustration style，二次元动漫角色插画风格，非三次元真人照片）`;
+    }
+    return effectiveOriginal;
   }
 
   async function handleImageGen(msg, chatId, senderId, speakerName, parsed, options = {}) {
@@ -3262,7 +3326,7 @@ if (timer) clearTimeout(timer);
         if (!options.skipAfterAnswer) {
           const refCtx = await fetchVisualReferenceForPrompt(question || p);
           if (refCtx) {
-            finalPrompt = await expandImagePromptWithLLM(p, refCtx);
+            finalPrompt = await expandImagePromptWithLLM(p, refCtx, { userQuestion: question });
           }
         }
         logger.info(`生图工具开始（${provider.name}/${provider.model}）：${finalPrompt.slice(0, 300)}`);
